@@ -275,3 +275,103 @@ async def test_live_llm_provider_smoke_when_key_configured() -> None:
     assert resp.provider == settings.llm_provider
     # Keep SimpleNamespace imported check clean
     assert SimpleNamespace(ok=True).ok
+
+
+async def test_groq_retries_unknown_tool_call_with_explicit_tool_guidance() -> None:
+    class FakeResponse:
+        def __init__(self, status_code: int, body: dict) -> None:
+            self.status_code = status_code
+            self.text = json.dumps(body)
+            self._body = body
+            self.headers: dict[str, str] = {}
+
+        def json(self) -> dict:
+            return self._body
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.payloads: list[dict] = []
+            self.responses = [
+                FakeResponse(
+                    429,
+                    {"error": {"code": "rate_limit_exceeded", "message": "Retry shortly"}},
+                ),
+                FakeResponse(
+                    429,
+                    {"error": {"code": "rate_limit_exceeded", "message": "Retry shortly"}},
+                ),
+                FakeResponse(
+                    429,
+                    {"error": {"code": "rate_limit_exceeded", "message": "Retry shortly"}},
+                ),
+                FakeResponse(
+                    400,
+                    {
+                        "error": {
+                            "code": "tool_use_failed",
+                            "message": (
+                                "attempted to call tool 'json' which was not in request.tools"
+                            ),
+                        }
+                    },
+                ),
+                FakeResponse(
+                    200,
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": (
+                                        '{"reply":"I can help with that.",'
+                                        '"suggested_replies":["Show jobs"],'
+                                        '"referenced_job_ids":[]}'
+                                    )
+                                },
+                                "finish_reason": "stop",
+                            }
+                        ]
+                    },
+                ),
+            ]
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, traceback):
+            return False
+
+        async def post(self, endpoint: str, *, headers: dict, json: dict) -> FakeResponse:
+            self.payloads.append(json)
+            return self.responses.pop(0)
+
+    settings = get_settings().model_copy(
+        update={
+            "llm_provider": "groq",
+            "groq_api_key": "test-key",
+            "llm_model": "openai/gpt-oss-120b",
+        }
+    )
+    fake_client = FakeClient()
+    tools = [
+        {
+            "name": "search_jobs",
+            "description": "Search jobs",
+            "input_schema": {"type": "object", "properties": {}},
+        }
+    ]
+
+    with (
+        patch("app.agent.llm.httpx.AsyncClient", return_value=fake_client),
+        patch("app.agent.llm.asyncio.sleep", new=AsyncMock()),
+    ):
+        response = await LLMClient(settings).complete(
+            system="Return a JSON object when answering.",
+            messages=[{"role": "user", "content": "Find backend roles"}],
+            tools=tools,
+        )
+
+    assert response.text.startswith('{"reply":')
+    assert len(fake_client.payloads) == 5
+    retry_system = fake_client.payloads[-1]["messages"][0]["content"]
+    assert "The only available tools are: search_jobs" in retry_system
+    assert "Never call a tool named 'json'" in retry_system

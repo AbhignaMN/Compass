@@ -195,8 +195,32 @@ class LLMClient:
         }
         async with httpx.AsyncClient(timeout=httpx.Timeout(45.0)) as client:
             resp: httpx.Response | None = None
+            invalid_tool_retry = False
             for attempt in range(4):
                 resp = await client.post(endpoint, headers=headers, json=payload)
+                if (
+                    resp.status_code == 400
+                    and tools
+                    and not invalid_tool_retry
+                    and _is_invalid_tool_call_error(resp)
+                ):
+                    invalid_tool_retry = True
+                    allowed_tools = ", ".join(tool["name"] for tool in tools)
+                    logger.warning(
+                        "Retrying %s call after model requested an unavailable tool",
+                        provider,
+                    )
+                    payload["messages"][0]["content"] = (
+                        f"{system}\n\n"
+                        "Your previous response tried to call a tool that was not provided. "
+                        f"The only available tools are: {allowed_tools}. "
+                        "When naming jobs, first use the supplied search and ranking tools "
+                        "and only refer to their results. "
+                        "Never call a tool named 'json'. If you are ready to answer, "
+                        "return the required JSON as ordinary assistant message content, "
+                        "not as a tool call."
+                    )
+                    resp = await client.post(endpoint, headers=headers, json=payload)
                 if resp.status_code == 400 and json_mode and "json_validate_failed" in resp.text:
                     # Fallback gracefully if provider-side JSON grammar rejected reasoning tokens
                     logger.warning("Retrying %s call without strict response_format", provider)
@@ -242,6 +266,24 @@ class LLMClient:
             provider=provider,
             model=model,
         )
+
+
+def _is_invalid_tool_call_error(resp: httpx.Response) -> bool:
+    try:
+        body = resp.json()
+    except ValueError:
+        return False
+    if not isinstance(body, dict):
+        return False
+    error = body.get("error")
+    if not isinstance(error, dict):
+        return False
+    message = error.get("message")
+    return (
+        error.get("code") == "tool_use_failed"
+        and isinstance(message, str)
+        and "not in request.tools" in message
+    )
 
 
 _RETRY_SECONDS_RE = re.compile(r"try again in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s)", re.IGNORECASE)
