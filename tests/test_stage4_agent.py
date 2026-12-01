@@ -277,7 +277,7 @@ async def test_live_llm_provider_smoke_when_key_configured() -> None:
     assert SimpleNamespace(ok=True).ok
 
 
-async def test_groq_retries_unknown_tool_call_with_explicit_tool_guidance() -> None:
+async def test_groq_recovers_repeated_unknown_json_tool_call() -> None:
     class FakeResponse:
         def __init__(self, status_code: int, body: dict) -> None:
             self.status_code = status_code
@@ -312,24 +312,38 @@ async def test_groq_retries_unknown_tool_call_with_explicit_tool_guidance() -> N
                             "message": (
                                 "attempted to call tool 'json' which was not in request.tools"
                             ),
+                            "failed_generation": json.dumps(
+                                {
+                                    "name": "json",
+                                    "arguments": {
+                                        "reply": "4",
+                                        "suggested_replies": [],
+                                        "referenced_job_ids": [],
+                                    },
+                                }
+                            ),
                         }
                     },
                 ),
                 FakeResponse(
-                    200,
+                    400,
                     {
-                        "choices": [
-                            {
-                                "message": {
-                                    "content": (
-                                        '{"reply":"I can help with that.",'
-                                        '"suggested_replies":["Show jobs"],'
-                                        '"referenced_job_ids":[]}'
-                                    )
-                                },
-                                "finish_reason": "stop",
-                            }
-                        ]
+                        "error": {
+                            "code": "tool_use_failed",
+                            "message": (
+                                "attempted to call tool 'json' which was not in request.tools"
+                            ),
+                            "failed_generation": json.dumps(
+                                {
+                                    "name": "json",
+                                    "arguments": {
+                                        "reply": "4",
+                                        "suggested_replies": [],
+                                        "referenced_job_ids": [],
+                                    },
+                                }
+                            ),
+                        }
                     },
                 ),
             ]
@@ -370,7 +384,12 @@ async def test_groq_retries_unknown_tool_call_with_explicit_tool_guidance() -> N
             tools=tools,
         )
 
-    assert response.text.startswith('{"reply":')
+    assert json.loads(response.text) == {
+        "reply": "4",
+        "suggested_replies": [],
+        "referenced_job_ids": [],
+    }
+    assert response.tool_calls == []
     assert len(fake_client.payloads) == 5
     retry_system = fake_client.payloads[-1]["messages"][0]["content"]
     assert "The only available tools are: search_jobs" in retry_system

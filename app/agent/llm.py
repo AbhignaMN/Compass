@@ -221,6 +221,19 @@ class LLMClient:
                         "not as a tool call."
                     )
                     resp = await client.post(endpoint, headers=headers, json=payload)
+                    if provider == "groq" and resp.status_code == 400:
+                        fallback_text = _extract_invalid_json_tool_output(resp)
+                        if fallback_text is not None:
+                            logger.warning(
+                                "Using Groq's rejected json tool output as assistant content"
+                            )
+                            return LLMResponse(
+                                text=fallback_text,
+                                tool_calls=[],
+                                stop_reason="stop",
+                                provider=provider,
+                                model=model,
+                            )
                 if resp.status_code == 400 and json_mode and "json_validate_failed" in resp.text:
                     # Fallback gracefully if provider-side JSON grammar rejected reasoning tokens
                     logger.warning("Retrying %s call without strict response_format", provider)
@@ -284,6 +297,42 @@ def _is_invalid_tool_call_error(resp: httpx.Response) -> bool:
         and isinstance(message, str)
         and "not in request.tools" in message
     )
+
+
+def _extract_invalid_json_tool_output(resp: httpx.Response) -> str | None:
+    try:
+        body = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(body, dict):
+        return None
+    error = body.get("error")
+    if not isinstance(error, dict):
+        return None
+    message = error.get("message")
+    if (
+        error.get("code") != "tool_use_failed"
+        or not isinstance(message, str)
+        or "not in request.tools" not in message
+    ):
+        return None
+    failed_generation = error.get("failed_generation")
+    if not isinstance(failed_generation, str):
+        return None
+    try:
+        generated = json.loads(failed_generation)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(generated, dict) or generated.get("name") != "json":
+        return None
+    arguments = generated.get("arguments")
+    if (
+        not isinstance(arguments, dict)
+        or not isinstance(arguments.get("reply"), str)
+        or not arguments["reply"].strip()
+    ):
+        return None
+    return json.dumps(arguments)
 
 
 _RETRY_SECONDS_RE = re.compile(r"try again in\s+([0-9]+(?:\.[0-9]+)?)\s*(ms|s)", re.IGNORECASE)
